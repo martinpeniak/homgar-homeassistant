@@ -8,7 +8,18 @@
         "data": {
           "email": "Email",
           "password": "Password",
-          "area_code": "Area Code"
+          "area_code": "Area Code",
+          "app_code": "Brand / app partition"
+        }
+      },
+      "reauth_confirm": {
+        "title": "HomGar Reauthentication",
+        "description": "Update the HomGar account credentials.",
+        "data": {
+          "email": "Email",
+          "password": "Password",
+          "area_code": "Area Code",
+          "app_code": "Brand / app partition"
         }
       }
     },
@@ -19,7 +30,8 @@
       "unknown": "Unexpected error occurred"
     },
     "abort": {
-      "already_configured": "Account is already configured"
+      "already_configured": "Account is already configured",
+      "reauth_successful": "Reauthentication successful"
     }
   },
   "options": {
@@ -44,7 +56,7 @@
         },
         "zone": {
           "name": "Zone",
-          "description": "The irrigation zone number (1-3)"
+          "description": "The irrigation zone number (1-4)"
         },
         "duration": {
           "name": "Duration",
@@ -62,7 +74,7 @@
         },
         "zone": {
           "name": "Zone",
-          "description": "The irrigation zone number (1-3)"
+          "description": "The irrigation zone number (1-4)"
         }
       }
     }

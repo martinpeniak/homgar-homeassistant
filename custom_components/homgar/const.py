@@ -9,14 +9,26 @@ DOMAIN: Final = "homgar"
 CONF_EMAIL: Final = "email"
 CONF_PASSWORD: Final = "password"
 CONF_AREA_CODE: Final = "area_code"
+CONF_APP_CODE: Final = "app_code"
 CONF_DURATION: Final = "duration"
 
 # Default values
 DEFAULT_AREA_CODE: Final = "33"
+APP_CODE_AUTO: Final = "auto"
+APP_CODE_HOMGAR: Final = "1"
+APP_CODE_RAINPOINT_HOME: Final = "2"
+DEFAULT_APP_CODE: Final = APP_CODE_AUTO
+HOMGAR_APP_VERSION: Final = "2.22.2080"
+RAINPOINT_APP_VERSION: Final = "2.21.2075"
+APP_CODE_OPTIONS: Final = {
+    APP_CODE_AUTO: "Auto",
+    APP_CODE_HOMGAR: "HomGar",
+    APP_CODE_RAINPOINT_HOME: "RainPoint Home",
+}
 DEFAULT_UPDATE_INTERVAL: Final = 3600  # 1 hour (relying on MQTT for real-time updates)
 
 # API
-API_BASE_URL: Final = "https://region3.homgarus.com"
+API_BASE_URL: Final = "https://region03.homgarus.com:1443"
 API_TIMEOUT: Final = 10
 
 # Entity types

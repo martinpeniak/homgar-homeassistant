@@ -17,6 +17,15 @@ except ImportError:
 
 from .devices import HomgarHome, MODEL_CODE_MAPPING, HomgarHubDevice
 from .logutil import TRACE, get_logger
+from .const import (
+    API_BASE_URL,
+    APP_CODE_AUTO,
+    APP_CODE_HOMGAR,
+    APP_CODE_RAINPOINT_HOME,
+    DEFAULT_APP_CODE,
+    HOMGAR_APP_VERSION,
+    RAINPOINT_APP_VERSION,
+)
 
 logger = get_logger(__name__)
 
@@ -39,7 +48,8 @@ class HomgarApi:
     def __init__(
             self,
             auth_cache: Optional[dict] = None,
-            api_base_url: str = "https://region3.homgarus.com",
+            api_base_url: str = API_BASE_URL,
+            app_code: str = DEFAULT_APP_CODE,
             requests_session: requests.Session = None
     ):
         """
@@ -48,9 +58,11 @@ class HomgarApi:
             Save this dict on exit and supply it again next time constructing this object to avoid logging in
             if a valid token is still present.
         :param api_base_url: The base URL for the Homgar API. Omit trailing slash.
+        :param app_code: HomGar/RainPoint app partition code, or "auto" to try both.
         :param requests_session: Optional requests lib session to use. New session is created if omitted.
         """
         self.session = requests_session or requests.Session()
+        self.app_code = str(app_code or DEFAULT_APP_CODE)
         
         # Configure retries for the session
         from requests.adapters import HTTPAdapter
@@ -79,13 +91,13 @@ class HomgarApi:
         self._subscription_hids = []
 
     def _request(self, method, url, with_auth=True, headers=None, **kwargs):
-        logger.log(TRACE, "%s %s %s", method, url, kwargs)
+        logger.log(TRACE, "%s %s %s", method, url, self._redact_request_kwargs(kwargs))
         
-        # Primary base headers requested by user
+        # Primary base headers requested by the mobile apps.
         base_headers = {
             "lang": "en",
-            "version": "2.21.2075",
-            "appCode": "1",
+            "version": self._request_app_version(),
+            "appCode": self._request_app_code(),
             "sceneType": "1",
             "Content-Type": "application/json; charset=utf-8",
             "User-Agent": "okhttp/4.9.2"
@@ -130,10 +142,29 @@ class HomgarApi:
         if code != 0:
             logger.error(
                 "HomGar API error code %s on %s %s with kwargs: %s | response: %s",
-                code, method, path, kwargs, response
+                code, method, path, self._redact_request_kwargs(kwargs), response
             )
             raise HomgarApiException(code, response.get('msg'), response.get('data'))
         return response.get('data')
+
+    def _redact_request_kwargs(self, kwargs: dict) -> dict:
+        """Return request kwargs safe for logs."""
+        redacted = dict(kwargs)
+        body = redacted.get("json")
+        if isinstance(body, dict):
+            safe_body = dict(body)
+            for key in ("phoneOrEmail", "password", "deviceId", "pushId", "refreshToken"):
+                if key in safe_body:
+                    safe_body[key] = "***"
+            redacted["json"] = safe_body
+        headers = redacted.get("headers")
+        if isinstance(headers, dict):
+            safe_headers = dict(headers)
+            for key in ("auth", "Authorization"):
+                if key in safe_headers:
+                    safe_headers[key] = "***"
+            redacted["headers"] = safe_headers
+        return redacted
 
     def _get_json(self, path, **kwargs):
         return self._request_json("GET", path, **kwargs)
@@ -148,6 +179,24 @@ class HomgarApi:
     def _post_json(self, path, body, **kwargs):
         return self._request_json("POST", path, json=body, **kwargs)
 
+    def _request_app_code(self) -> str:
+        """Return the concrete appCode to send on non-login API calls."""
+        if self.app_code == APP_CODE_AUTO:
+            return APP_CODE_HOMGAR
+        return self.app_code
+
+    def _request_app_version(self) -> str:
+        """Return the app version expected by the selected mobile app partition."""
+        if self._request_app_code() == APP_CODE_RAINPOINT_HOME:
+            return RAINPOINT_APP_VERSION
+        return HOMGAR_APP_VERSION
+
+    def _login_app_codes(self) -> tuple[str, ...]:
+        """Return appCode candidates for login."""
+        if self.app_code == APP_CODE_AUTO:
+            return (APP_CODE_HOMGAR, APP_CODE_RAINPOINT_HOME)
+        return (self.app_code,)
+
     def login(self, email: str, password: str, area_code="31") -> None:
         """
         Perform a new login.
@@ -155,21 +204,119 @@ class HomgarApi:
         :param password: Account password
         :param area_code: Seems to need to be the phone country code associated with the account, e.g. "31" for NL
         """
+        requested_app_code = self.app_code
+        last_error = None
+
+        for app_code in self._login_app_codes():
+            self.app_code = app_code
+            try:
+                return self._login_once(email, password, area_code)
+            except HomgarApiException as err:
+                last_error = err
+                if requested_app_code != APP_CODE_AUTO or err.code == 9993:
+                    raise
+                logger.warning("HomGar login failed with appCode %s: %s", app_code, err)
+
+        self.app_code = requested_app_code
+        if last_error:
+            raise last_error
+
+    def _login_once(self, email: str, password: str, area_code="31") -> None:
+        """Perform one login attempt using the currently selected appCode."""
+        if self.app_code in (APP_CODE_HOMGAR, APP_CODE_RAINPOINT_HOME):
+            login_payload = {
+                "areaCode": area_code,
+                "phoneOrEmail": email,
+                "password": hashlib.md5(password.encode('utf-8')).hexdigest(),
+                "pushId": self._push_id(),
+                "deviceType": 1,
+                "deviceModel": "Home Assistant",
+                "language": "en",
+                "isocode": self._iso_code_for_area(area_code),
+                "deviceId": self._device_id(),
+                "osVersion": 35,
+            }
+            agreement_version = self._agreement_version()
+            if agreement_version:
+                login_payload["agreementVer"] = agreement_version
+            data = self._post_json("/app/auth/login", login_payload, with_auth=False)
+            self._store_login_data(email, data)
+            return
+
+        # Legacy endpoint retained for older app partitions/forks.
         data = self._post_json("/auth/basic/app/login", {
             "areaCode": area_code,
             "phoneOrEmail": email,
             "password": hashlib.md5(password.encode('utf-8')).hexdigest(),
-            "deviceId": binascii.b2a_hex(os.urandom(16)).decode('utf-8')
+            "deviceId": self._device_id()
         }, with_auth=False)
+        self._store_login_data(email, data)
+
+    def _device_id(self) -> str:
+        """Return the stable mobile-style device id used for HomGar auth."""
+        device_id = self.cache.get("device_id")
+        if not isinstance(device_id, str) or len(device_id) != 32:
+            device_id = uuid.uuid4().hex
+            self.cache["device_id"] = device_id
+        return device_id
+
+    def _push_id(self) -> str:
+        """Return a stable push id for the login payload."""
+        push_id = self.cache.get("push_id")
+        if not isinstance(push_id, str) or not push_id:
+            push_id = uuid.uuid4().hex
+            self.cache["push_id"] = push_id
+        return push_id
+
+    def _agreement_version(self) -> str | None:
+        """Return the current privacy agreement version required by login."""
+        cached = self.cache.get("agreement_ver")
+        if isinstance(cached, str) and cached:
+            return cached
+        try:
+            data = self._request_json(
+                "GET", "/app/common/core/agreement", with_auth=False
+            )
+        except HomgarApiException as err:
+            logger.debug("Could not fetch HomGar agreement version: %s", err)
+            return None
+        if isinstance(data, dict):
+            version = data.get("version")
+            if isinstance(version, str) and version:
+                self.cache["agreement_ver"] = version
+                return version
+        return None
+
+    def _iso_code_for_area(self, area_code: str) -> str:
+        """Map the selected phone area code to the ISO code sent by the app."""
+        normalized = str(area_code or "").strip().lstrip("+")
+        return {
+            "1": "US",
+            "31": "NL",
+            "32": "BE",
+            "33": "FR",
+            "34": "ES",
+            "39": "IT",
+            "41": "CH",
+            "43": "AT",
+            "44": "GB",
+            "49": "DE",
+            "86": "CN",
+            "351": "PT",
+        }.get(normalized, "US")
+
+    def _store_login_data(self, email: str, data: dict) -> None:
+        """Store login response fields in the auth cache."""
         user_data = data.get('user', {})
         self.cache['email'] = email
         self.cache['token'] = data.get('token')
-        self.cache['token_expires'] = datetime.utcnow().timestamp() + data.get('tokenExpired')
+        self.cache['token_expires'] = datetime.utcnow().timestamp() + data.get('tokenExpired', 0)
         self.cache['refresh_token'] = data.get('refreshToken')
         self.cache['mqtt_host'] = data.get('mqttHostUrl')
         self.cache['v_device_name'] = user_data.get('deviceName')
         self.cache['v_device_secret'] = user_data.get('deviceSecret')
         self.cache['v_product_key'] = user_data.get('productKey')
+        self.cache['app_code'] = self.app_code
         
         # DEBUG: Inspect the structure to find the real virtual device ID
         safe_user_data = {k: ("***" if "secret" in k.lower() or "password" in k.lower() else v) for k, v in user_data.items()}

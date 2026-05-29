@@ -13,9 +13,12 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .api import HomgarApi, HomgarApiException
 from .const import (
+    APP_CODE_OPTIONS,
     CONF_AREA_CODE,
+    CONF_APP_CODE,
     CONF_EMAIL,
     CONF_PASSWORD,
+    DEFAULT_APP_CODE,
     DEFAULT_AREA_CODE,
     DOMAIN,
     CONF_DURATION,
@@ -29,20 +32,23 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
         vol.Required(CONF_EMAIL): str,
         vol.Required(CONF_PASSWORD): str,
         vol.Optional(CONF_AREA_CODE, default=DEFAULT_AREA_CODE): str,
+        vol.Optional(CONF_APP_CODE, default=DEFAULT_APP_CODE): vol.In(
+            list(APP_CODE_OPTIONS)
+        ),
     }
 )
 
 
 async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
     """Validate the user input allows us to connect."""
-    api = HomgarApi()
+    api = HomgarApi(app_code=data.get(CONF_APP_CODE, DEFAULT_APP_CODE))
     
     try:
         await hass.async_add_executor_job(
             api.login, data[CONF_EMAIL], data[CONF_PASSWORD], data[CONF_AREA_CODE]
         )
     except HomgarApiException as err:
-        if err.code == 1005:  # Invalid credentials
+        if err.code in (1005, 2001, 2002):  # Invalid credentials/account/app partition
             raise InvalidAuth from err
         raise CannotConnect from err
     except Exception as err:
@@ -63,6 +69,7 @@ class HomgarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for HomGar."""
 
     VERSION = 1
+    _reauth_entry: config_entries.ConfigEntry | None = None
 
     @staticmethod
     @callback
@@ -101,6 +108,66 @@ class HomgarConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="user", data_schema=STEP_USER_DATA_SCHEMA, errors=errors
+        )
+
+    async def async_step_reauth(self, entry_data: dict[str, Any]) -> FlowResult:
+        """Handle reauthentication."""
+        entry_id = self.context.get("entry_id")
+        if entry_id:
+            self._reauth_entry = self.hass.config_entries.async_get_entry(entry_id)
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Confirm reauthentication details."""
+        data_schema = STEP_USER_DATA_SCHEMA
+        if self._reauth_entry is not None:
+            entry_data = self._reauth_entry.data
+            data_schema = vol.Schema(
+                {
+                    vol.Required(CONF_EMAIL, default=entry_data.get(CONF_EMAIL, "")): str,
+                    vol.Required(CONF_PASSWORD): str,
+                    vol.Optional(
+                        CONF_AREA_CODE,
+                        default=entry_data.get(CONF_AREA_CODE, DEFAULT_AREA_CODE),
+                    ): str,
+                    vol.Optional(
+                        CONF_APP_CODE,
+                        default=entry_data.get(CONF_APP_CODE, DEFAULT_APP_CODE),
+                    ): vol.In(list(APP_CODE_OPTIONS)),
+                }
+            )
+
+        if user_input is None:
+            return self.async_show_form(
+                step_id="reauth_confirm", data_schema=data_schema
+            )
+
+        errors = {}
+        try:
+            await validate_input(self.hass, user_input)
+        except CannotConnect:
+            errors["base"] = "cannot_connect"
+        except InvalidAuth:
+            errors["base"] = "invalid_auth"
+        except NoHomes:
+            errors["base"] = "no_homes"
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.exception("Unexpected exception")
+            errors["base"] = "unknown"
+        else:
+            if self._reauth_entry is None:
+                return self.async_abort(reason="unknown")
+            data = {**self._reauth_entry.data, **user_input}
+            self.hass.config_entries.async_update_entry(
+                self._reauth_entry, data=data, title="HomGar"
+            )
+            await self.hass.config_entries.async_reload(self._reauth_entry.entry_id)
+            return self.async_abort(reason="reauth_successful")
+
+        return self.async_show_form(
+            step_id="reauth_confirm", data_schema=data_schema, errors=errors
         )
 
 
